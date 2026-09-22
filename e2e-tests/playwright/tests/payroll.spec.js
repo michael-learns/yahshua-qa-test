@@ -1,234 +1,336 @@
-/**
- * Playwright E2E Tests — PH Payroll Calculator
- *
- * Run with: npx playwright test (from e2e-tests/)
- *
- * These tests check both happy paths and known bugs.
- * Candidates should add more tests as they discover additional issues.
- */
+const { test, expect } = require('@playwright/test')
 
-const { test, expect, request } = require('@playwright/test')
+const API_URL = process.env.API_URL || 'http://localhost:8000/api'
 
-const BASE_URL = 'http://localhost:3000'
-const API_URL = 'http://localhost:8000/api'
+function employeePayload(overrides = {}) {
+  const unique = `${Date.now()}-${Math.floor(Math.random() * 100000)}`
+  return {
+    first_name: 'Automation',
+    last_name: 'Candidate',
+    email: `qa.${unique}@example.com`,
+    position: 'QA Engineer',
+    department: 'Quality Assurance',
+    employment_type: 'regular',
+    monthly_salary: '50000.00',
+    date_hired: '2024-01-01',
+    ...overrides,
+  }
+}
 
-test.describe('Dashboard', () => {
-  test('loads and shows API status as Online', async ({ page }) => {
+async function createEmployee(request, overrides = {}) {
+  const response = await request.post(`${API_URL}/employees/`, {
+    data: employeePayload(overrides),
+  })
+  expect(response.status()).toBe(201)
+  return response.json()
+}
+
+async function deletePayrollRecord(request, id) {
+  if (!id) return
+  const response = await request.delete(`${API_URL}/payroll-history/${id}/`)
+  expect([204, 404]).toContain(response.status())
+}
+
+async function deleteEmployee(request, id) {
+  if (!id) return
+  const response = await request.delete(`${API_URL}/employees/${id}/`)
+  expect([204, 404]).toContain(response.status())
+}
+
+test.describe('UI smoke and critical journeys', () => {
+  test('dashboard renders live system summary', async ({ page }) => {
     await page.goto('/')
-    await expect(page.getByText('Dashboard')).toBeVisible()
-    await expect(page.getByText('Online')).toBeVisible()
+
+    await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+    await expect(page.getByText('API Online', { exact: true })).toBeVisible()
+    await expect(page.getByText('Active Employees', { exact: true })).toBeVisible()
+    await expect(page.getByText('Payroll Records', { exact: true })).toBeVisible()
   })
 
-  test('shows employee count', async ({ page }) => {
+  test('primary navigation opens every application area', async ({ page }) => {
     await page.goto('/')
-    await expect(page.getByText('Active Employees')).toBeVisible()
-  })
-})
 
-test.describe('Employee List', () => {
-  test.beforeEach(async ({ page }) => {
+    const destinations = [
+      ['Employees', /\/employees$/],
+      ['Calculator', /\/calculate$/],
+      ['History', /\/history$/],
+      ['Tax Info', /\/tax-info$/],
+      ['Dashboard', /\/$/],
+    ]
+
+    for (const [name, expectedUrl] of destinations) {
+      await page.getByRole('link', { name, exact: true }).click()
+      await expect(page).toHaveURL(expectedUrl)
+    }
+  })
+
+  test('employee directory displays seeded business data', async ({ page }) => {
     await page.goto('/employees')
+
+    await expect(page.getByRole('heading', { name: 'Employees' })).toBeVisible()
+    await expect(page.getByText('Juan Dela Cruz', { exact: true })).toBeVisible()
+    await expect(page.getByText('Ana Garcia', { exact: true })).toBeVisible()
+    expect(await page.locator('tbody tr').count()).toBeGreaterThanOrEqual(5)
   })
 
-  test('displays 5 employees from sample data', async ({ page }) => {
-    const rows = page.locator('table tbody tr')
-    await expect(rows).toHaveCount(5)
-  })
-
-  test('shows Juan Dela Cruz', async ({ page }) => {
-    await expect(page.getByText('Juan Dela Cruz')).toBeVisible()
-  })
-
-  test('shows Ana Garcia as contractual', async ({ page }) => {
-    await expect(page.getByText('Ana Garcia')).toBeVisible()
-    await expect(page.getByText('contractual')).toBeVisible()
-  })
-
-  test('can open add employee form', async ({ page }) => {
-    await page.getByRole('button', { name: 'Add Employee' }).click()
-    await expect(page.getByText('Add New Employee')).toBeVisible()
-  })
-})
-
-test.describe('Payroll Calculator', () => {
-  test.beforeEach(async ({ page }) => {
+  test('payroll can be calculated and displayed for an active employee', async ({ page, request }) => {
     await page.goto('/calculate')
-  })
-
-  test('shows calculator form', async ({ page }) => {
-    await expect(page.getByText('Payroll Calculator')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Calculate Payroll' })).toBeVisible()
-  })
-
-  test('calculates payroll and shows results', async ({ page }) => {
-    // Select the first employee (Juan Dela Cruz)
-    await page.locator('select').first().selectOption({ index: 1 })
+    const selects = page.locator('select')
+    await selects.nth(0).selectOption('1')
+    await selects.nth(1).selectOption('11')
+    await selects.nth(2).selectOption('2029')
     await page.getByRole('button', { name: 'Calculate Payroll' }).click()
-    await expect(page.getByText('Payroll Result')).toBeVisible({ timeout: 10000 })
-    await expect(page.getByText('Net Pay')).toBeVisible()
+
+    await expect(page.getByRole('heading', { name: /Payroll Result — Juan Dela Cruz/ })).toBeVisible()
+    await expect(page.getByText('Net Pay', { exact: true })).toBeVisible()
+
+    const historyResponse = await request.get(`${API_URL}/payroll-history/?employee_id=1&year=2029`)
+    const records = await historyResponse.json()
+    const createdRecord = records.find(record => record.period_month === 11)
+    await deletePayrollRecord(request, createdRecord?.id)
   })
 
-  /**
-   * BUG #2: Negative salary input — no validation
-   *
-   * EXPECTED: Form should show validation error for -5000.
-   * ACTUAL: Form submits successfully with negative salary.
-   */
-  test('[BUG #2] form accepts negative override salary without validation error', async ({ page }) => {
-    await page.locator('select').first().selectOption({ index: 1 })
-    const salaryInput = page.locator('input[type="number"]').first()
-    await salaryInput.fill('-5000')
-
-    // Check that there is no min attribute preventing negative input
-    const minAttr = await salaryInput.getAttribute('min')
-    expect(minAttr).toBeNull() // BUG CONFIRMED: min attribute is missing
-
-    // Form submits without client-side error
-    await page.getByRole('button', { name: 'Calculate Payroll' }).click()
-    await page.waitForTimeout(2000)
-    // Candidates: document what happens after submission
-  })
-})
-
-test.describe('Payroll History', () => {
-  test.beforeEach(async ({ page }) => {
+  test('history filter limits the table to the selected year', async ({ page }) => {
     await page.goto('/history')
-  })
-
-  test('displays 10 payroll records from fixtures', async ({ page }) => {
-    const rows = page.locator('table tbody tr')
-    await expect(rows).toHaveCount(10, { timeout: 10000 })
-  })
-
-  test('shows employee names in history', async ({ page }) => {
-    await expect(page.getByText('Juan Dela Cruz').first()).toBeVisible()
-  })
-
-  test('can filter by year', async ({ page }) => {
+    await expect(page.locator('tbody tr').first()).toBeVisible()
     await page.locator('select').selectOption('2025')
-    const rows = page.locator('table tbody tr')
-    await expect(rows).toHaveCount.greaterThan(0)
-  })
-})
 
-test.describe('Tax Info', () => {
-  test.beforeEach(async ({ page }) => {
+    const rows = page.locator('tbody tr')
+    await expect(rows).toHaveCount(8)
+    await expect(rows.first()).toContainText('2025')
+  })
+
+  test('tax reference shows all configured contribution sections', async ({ page }) => {
     await page.goto('/tax-info')
-  })
 
-  test('shows TRAIN Law tax table', async ({ page }) => {
-    await expect(page.getByText('TRAIN Law Income Tax Brackets')).toBeVisible()
-  })
-
-  test('shows tax-exempt bracket', async ({ page }) => {
-    await expect(page.getByText('₱0 – ₱250,000')).toBeVisible()
-    await expect(page.getByText('0%')).toBeVisible()
-  })
-
-  test('shows all three contribution sections', async ({ page }) => {
-    await expect(page.getByText('SSS Contributions')).toBeVisible()
-    await expect(page.getByText('PhilHealth')).toBeVisible()
-    await expect(page.getByText('Pag-IBIG / HDMF')).toBeVisible()
+    await expect(page.getByText('TRAIN Law Income Tax Brackets (2023)', { exact: true })).toBeVisible()
+    await expect(page.getByText('₱0 – ₱250,000', { exact: true })).toBeVisible()
+    await expect(page.getByText('0%', { exact: true })).toBeVisible()
+    await expect(page.getByText('SSS Contributions', { exact: true })).toBeVisible()
+    await expect(page.getByText('PhilHealth', { exact: true })).toBeVisible()
+    await expect(page.getByText('Pag-IBIG / HDMF', { exact: true })).toBeVisible()
   })
 })
 
-test.describe('API Tests', () => {
-  test('GET /api/health/ returns 200', async ({ request }) => {
-    const res = await request.get(`${API_URL}/health/`)
-    expect(res.status()).toBe(200)
-    const body = await res.json()
-    expect(body.status).toBe('ok')
+test.describe('API contract and business rules', () => {
+  test('health endpoint returns an operational status', async ({ request }) => {
+    const response = await request.get(`${API_URL}/health/`)
+    expect(response.status()).toBe(200)
+    await expect(response).toBeOK()
+    expect(await response.json()).toMatchObject({ status: 'ok' })
   })
 
-  test('GET /api/employees/ returns 5 employees', async ({ request }) => {
-    const res = await request.get(`${API_URL}/employees/`)
-    expect(res.status()).toBe(200)
-    const employees = await res.json()
-    expect(employees).toHaveLength(5)
+  test('employee lifecycle supports create, read, update, list, and soft delete', async ({ request }) => {
+    const employee = await createEmployee(request)
+
+    const getResponse = await request.get(`${API_URL}/employees/${employee.id}/`)
+    expect(getResponse.status()).toBe(200)
+    expect((await getResponse.json()).email).toBe(employee.email)
+
+    const updateResponse = await request.put(`${API_URL}/employees/${employee.id}/`, {
+      data: { position: 'Senior QA Engineer' },
+    })
+    expect(updateResponse.status()).toBe(200)
+    expect((await updateResponse.json()).position).toBe('Senior QA Engineer')
+
+    await deleteEmployee(request, employee.id)
+
+    const listResponse = await request.get(`${API_URL}/employees/`)
+    const activeEmployees = await listResponse.json()
+    expect(activeEmployees.some(item => item.id === employee.id)).toBe(false)
   })
 
-  test('GET /api/tax-brackets/ returns brackets array', async ({ request }) => {
-    const res = await request.get(`${API_URL}/tax-brackets/`)
-    expect(res.status()).toBe(200)
-    const body = await res.json()
+  test('duplicate employee email is rejected with a validation response', async ({ request }) => {
+    const payload = employeePayload()
+    const firstResponse = await request.post(`${API_URL}/employees/`, { data: payload })
+    expect(firstResponse.status()).toBe(201)
+    const employee = await firstResponse.json()
+
+    const duplicateResponse = await request.post(`${API_URL}/employees/`, { data: payload })
+    expect(duplicateResponse.status()).toBe(400)
+    expect(await duplicateResponse.json()).toHaveProperty('email')
+
+    await deleteEmployee(request, employee.id)
+  })
+
+  test('payroll calculation persists a balanced result in history', async ({ request }) => {
+    const employee = await createEmployee(request)
+    const calculationResponse = await request.post(`${API_URL}/calculate-payroll/`, {
+      data: { employee_id: employee.id, period_month: 1, period_year: 2028 },
+    })
+
+    expect(calculationResponse.status()).toBe(201)
+    const calculation = await calculationResponse.json()
+    expect(Number(calculation.net_pay)).toBe(
+      Number(calculation.basic_salary) - Number(calculation.total_deductions),
+    )
+
+    const historyResponse = await request.get(
+      `${API_URL}/payroll-history/?employee_id=${employee.id}&year=2028`,
+    )
+    expect(historyResponse.status()).toBe(200)
+    const history = await historyResponse.json()
+    expect(history).toHaveLength(1)
+    expect(history[0].id).toBe(calculation.id)
+
+    await deletePayrollRecord(request, calculation.id)
+    await deleteEmployee(request, employee.id)
+  })
+
+  test('salary boundaries apply the documented contribution floors and ceilings', async ({ request }) => {
+    const employee = await createEmployee(request)
+    const cases = [
+      {
+        month: 2,
+        salary: '5000.00',
+        expected: { sss_employee: '225.00', philhealth_employee: '250.00', pagibig_employee: '100.00' },
+      },
+      {
+        month: 3,
+        salary: '300000.00',
+        expected: { sss_employee: '900.00', philhealth_employee: '2500.00', pagibig_employee: '200.00' },
+      },
+    ]
+
+    for (const testCase of cases) {
+      const response = await request.post(`${API_URL}/calculate-payroll/`, {
+        data: {
+          employee_id: employee.id,
+          period_month: testCase.month,
+          period_year: 2028,
+          override_salary: testCase.salary,
+        },
+      })
+      expect(response.status()).toBe(201)
+      const result = await response.json()
+      expect(result).toMatchObject(testCase.expected)
+      await deletePayrollRecord(request, result.id)
+    }
+
+    await deleteEmployee(request, employee.id)
+  })
+
+  test('tax-exempt boundary represented by two-decimal monthly salary returns zero tax', async ({ request }) => {
+    const employee = await createEmployee(request)
+    const response = await request.post(`${API_URL}/calculate-payroll/`, {
+      data: {
+        employee_id: employee.id,
+        period_month: 4,
+        period_year: 2028,
+        override_salary: '20833.33',
+      },
+    })
+
+    expect(response.status()).toBe(201)
+    const result = await response.json()
+    expect(result.income_tax).toBe('0.00')
+
+    await deletePayrollRecord(request, result.id)
+    await deleteEmployee(request, employee.id)
+  })
+
+  test('invalid required fields and period boundaries return HTTP 400', async ({ request }) => {
+    const invalidPayloads = [
+      {},
+      { employee_id: 1, period_month: 0, period_year: 2026 },
+      { employee_id: 1, period_month: 13, period_year: 2026 },
+      { employee_id: 1, period_month: 1, period_year: 1999 },
+      { employee_id: 1, period_month: 1, period_year: 2101 },
+    ]
+
+    for (const payload of invalidPayloads) {
+      const response = await request.post(`${API_URL}/calculate-payroll/`, { data: payload })
+      expect(response.status()).toBe(400)
+    }
+  })
+
+  test('tax-brackets endpoint exposes all six documented TRAIN brackets', async ({ request }) => {
+    const response = await request.get(`${API_URL}/tax-brackets/`)
+    expect(response.status()).toBe(200)
+    const body = await response.json()
     expect(body.brackets).toHaveLength(6)
+    expect(body.brackets[0]).toMatchObject({ min: 0, max: 250000, rate: 0 })
+  })
+})
+
+test.describe('Confirmed defects — expected failures until fixed', () => {
+  test('BUG-001: UI must reject a negative override salary', async ({ page }) => {
+    test.fail(true, 'BUG-001: the override field has no non-negative constraint')
+
+    await page.goto('/calculate')
+    const salaryInput = page.locator('input[type="number"]')
+    await salaryInput.fill('-5000')
+    expect(await salaryInput.evaluate(element => element.checkValidity())).toBe(false)
   })
 
-  /**
-   * BUG #1: Tax boundary — 250,000 should be exempt
-   *
-   * Using monthly salary of 20,833.33 (~250,000/year)
-   * EXPECTED: income_tax = 0.00
-   * ACTUAL: income_tax > 0 due to >= boundary bug
-   */
-  test('[BUG #1] income_tax is non-zero for annual salary of exactly 250,000', async ({ request }) => {
-    const res = await request.post(`${API_URL}/calculate-payroll/`, {
+  test('BUG-001: API must reject a negative override salary', async ({ request }) => {
+    test.fail(true, 'BUG-001: negative payroll is persisted with negative net pay')
+
+    const response = await request.post(`${API_URL}/calculate-payroll/`, {
       data: {
         employee_id: 1,
-        period_month: 7,
-        period_year: 2025,
-        override_salary: 20833.33,
+        period_month: 5,
+        period_year: 2029,
+        override_salary: '-5000.00',
       },
     })
-    expect(res.status()).toBe(200)
-    const body = await res.json()
-    console.log('Income tax for ~250k annual salary:', body.income_tax)
-    // BUG CONFIRMED when income_tax > 0:
-    // expect(Number(body.income_tax)).toBe(0)  // This line would FAIL due to Bug #1
-    expect(Number(body.income_tax)).toBeGreaterThan(0) // This PASSES, confirming Bug #1
+    const body = await response.json()
+    await deletePayrollRecord(request, body.id)
+    expect(response.status()).toBe(400)
   })
 
-  /**
-   * BUG #3: Wrong HTTP status for missing employee
-   *
-   * EXPECTED: HTTP 404
-   * ACTUAL: HTTP 200
-   */
-  test('[BUG #3] calculate-payroll returns 200 (not 404) for nonexistent employee', async ({ request }) => {
-    const res = await request.post(`${API_URL}/calculate-payroll/`, {
+  test('BUG-002: a zero override must not fall back to the stored salary', async ({ request }) => {
+    test.fail(true, 'BUG-002: a valid zero override is treated as a falsy missing value')
+
+    const response = await request.post(`${API_URL}/calculate-payroll/`, {
       data: {
-        employee_id: 99999,
-        period_month: 1,
-        period_year: 2025,
-      },
-      failOnStatusCode: false,
-    })
-    // BUG CONFIRMED: status is 200 instead of 404
-    expect(res.status()).toBe(200) // Should be 404 — this passing confirms Bug #3
-    const body = await res.json()
-    expect(body).toHaveProperty('error')
-    console.log('BUG #3: Got status', res.status(), 'expected 404. Body:', body)
-  })
-
-  test('GET /api/employees/99999/ returns 404 (correct behavior)', async ({ request }) => {
-    const res = await request.get(`${API_URL}/employees/99999/`, {
-      failOnStatusCode: false,
-    })
-    expect(res.status()).toBe(404)
-  })
-
-  test('POST /api/employees/ creates a new employee', async ({ request }) => {
-    const res = await request.post(`${API_URL}/employees/`, {
-      data: {
-        first_name: 'Test',
-        last_name: 'Candidate',
-        email: `qa.test.${Date.now()}@example.com`,
-        position: 'QA Engineer',
-        department: 'Quality Assurance',
-        employment_type: 'regular',
-        monthly_salary: '50000.00',
-        date_hired: '2024-01-01',
+        employee_id: 1,
+        period_month: 6,
+        period_year: 2029,
+        override_salary: '0.00',
       },
     })
-    expect(res.status()).toBe(201)
-    const body = await res.json()
-    expect(body.full_name).toBe('Test Candidate')
+    const body = await response.json()
+    await deletePayrollRecord(request, body.id)
+    expect(body.basic_salary).toBe('0.00')
   })
 
-  test('GET /api/payroll-history/ returns 10 records', async ({ request }) => {
-    const res = await request.get(`${API_URL}/payroll-history/`)
-    expect(res.status()).toBe(200)
-    const records = await res.json()
-    expect(records.length).toBeGreaterThanOrEqual(10)
+  test('BUG-003: missing employee must return HTTP 404', async ({ request }) => {
+    test.fail(true, 'BUG-003: API currently returns HTTP 200 with an error body')
+
+    const response = await request.post(`${API_URL}/calculate-payroll/`, {
+      data: { employee_id: 99999, period_month: 1, period_year: 2026 },
+    })
+    expect(response.status()).toBe(404)
   })
+
+  test('BUG-004: invalid history filters must return a controlled HTTP 400 response', async ({ request }) => {
+    test.fail(true, 'BUG-004: invalid numeric query values cause HTTP 500')
+
+    const response = await request.get(`${API_URL}/payroll-history/?year=abc`)
+    expect(response.status()).toBe(400)
+    expect(response.headers()['content-type']).toContain('application/json')
+  })
+
+  test('BUG-005: employee API must reject a negative monthly salary', async ({ request }) => {
+    test.fail(true, 'BUG-005: server-side salary validation is missing')
+
+    const response = await request.post(`${API_URL}/employees/`, {
+      data: employeePayload({ monthly_salary: '-1.00' }),
+    })
+    const body = await response.json()
+    if (response.status() === 201) await deleteEmployee(request, body.id)
+    expect(response.status()).toBe(400)
+  })
+
+  test('BUG-006: seeded history must respect the documented SSS ceiling', async ({ request }) => {
+    test.fail(true, 'BUG-006: seeded ₱25,000 payroll record exceeds the ₱900 employee SSS maximum')
+
+    const response = await request.get(`${API_URL}/payroll-history/1/`)
+    expect(response.status()).toBe(200)
+    const record = await response.json()
+    expect(record.sss_employee).toBe('900.00')
+    expect(record.sss_employer).toBe('1900.00')
+  })
+
 })
